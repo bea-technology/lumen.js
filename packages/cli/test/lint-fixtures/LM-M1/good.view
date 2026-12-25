@@ -1,0 +1,3 @@
+<div class="p20">
+  <button modal="add_domain" modal-class="modal-class p30">Add a domain</button>
+</div>

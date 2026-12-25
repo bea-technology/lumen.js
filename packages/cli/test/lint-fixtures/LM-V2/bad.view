@@ -1,0 +1,4 @@
+<div view="row" :data="item"></div>
+<script>
+    session.set("a", 1);
+</script>

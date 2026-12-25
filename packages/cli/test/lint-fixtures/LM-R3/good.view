@@ -1,0 +1,4 @@
+<h1>{{ nodes[2] }}</h1>
+<script>
+    function signedIn() { pushURL(location.pathname.replace(/^\/+/, "")); }
+</script>

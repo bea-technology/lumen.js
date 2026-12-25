@@ -37,6 +37,7 @@ $("body").on("click touch", ".navTgl", function (e) {
       _nav = true;
     }, 20);
   }
+  fireClickToggled(e, $(this));
   e.stopPropagation();
 });
 
@@ -470,13 +471,14 @@ $("body").on("modal-close", "[\\@modal-close]", function (ev, modal, cb) {
   let el = $(this),
     _v = el.attr("@modal-close");
   let props = modal.data("props");
-  let _fn = _v.split("(")[0];
   try {
-    if (typeof window[_v] === "function") cb(window[_fn](ev, el, modal, props));
-    else {
-      let _eva = eval(_v);
-      cb(_eva);
-    }
+    // 2026-12-02 (owner, measuring item 13): resolved through evalEvAttr, like every other @ attribute. The old
+    // path knew only `window[name]` or a raw `eval` in the RUNTIME's own scope, so a handler written where handlers
+    // are normally written — a function in the view's <script>, or an expression touching a view var — never ran:
+    // the eval threw, the catch swallowed it, and the modal closed with the handler silently skipped. Measured
+    // before: a view function handler never fired (0 calls) while the modal closed normally. After: 1 call, once.
+    let _eva = evalEvAttr(_v, { cType: "modal-close" }, el, "modal-close");
+    cb(_eva);
   } catch (e) {
     cb();
   }
@@ -571,6 +573,99 @@ function evalEvAttr(_v, ev, el, n, arg1, arg2, arg3) {
     }
   } catch (e) {
     return false;
+  }
+}
+
+/****** @scroll family — ONE capture-phase listener for the whole page ******
+ * 2026-12-01: V1 attached these per element in applyTriggers(), re-run on every
+ * globalWatch() pass; V2 never ported that pass, so @scroll and its siblings
+ * silently did nothing here. They cannot use the body delegation every other
+ * @ event uses: a `scroll` event does not bubble. One listener in the CAPTURE
+ * phase sees every scroll on the page — elements, the document and the window —
+ * whether the element was there at load or was rendered a second ago, with no
+ * listeners left behind by a re-render and nothing to remember to call.
+ *
+ *   @scroll         every scroll event, as it happens
+ *   @scroll-start   the first scroll of a burst (150ms of quiet before it)
+ *   @scroll-end     150ms after the last scroll of a burst
+ *   @scroll-top     the top was reached      (checked at scroll-end)
+ *   @scroll-bottom  the bottom was reached
+ *   @scroll-left    the left edge was reached
+ *   @scroll-right   the right edge was reached
+ *
+ * Signature is the usual (ev, el); `el` is the element that scrolled. When the
+ * page itself scrolls, el is <html> (document.scrollingElement) and the same
+ * attributes on <body> are honoured as well, because that is where V1 sites
+ * put them.
+ */
+var _scrollEndT = new WeakMap();
+var _scrollLast = new WeakMap();
+var _SCROLL_ATTRS = ["@scroll", "@scroll-start", "@scroll-end", "@scroll-top", "@scroll-bottom", "@scroll-left", "@scroll-right"];
+
+function _hasScrollAttrs(n) {
+  for (var i = 0; i < _SCROLL_ATTRS.length; i++) {
+    if (n.getAttribute(_SCROLL_ATTRS[i]) != null) return true;
+  }
+  return false;
+}
+
+function _scrollNodes(ev) {
+  var t = ev.target;
+  if (t && t.nodeType === 9) {
+    return [document.scrollingElement || document.documentElement, document.body];
+  }
+  return t && t.nodeType === 1 ? [t] : [];
+}
+
+function _scrollEdges(n) {
+  var top = n.scrollTop, left = n.scrollLeft;
+  return {
+    atTop: top <= 0,
+    atBottom: n.scrollHeight - top - n.clientHeight <= 1,
+    atLeft: left <= 0,
+    atRight: n.scrollWidth - left - n.clientWidth <= 1
+  };
+}
+
+function _onAnyScroll(ev) {
+  var nodes = _scrollNodes(ev);
+  for (var i = 0; i < nodes.length; i++) {
+    (function (n) {
+      if (!n || !_hasScrollAttrs(n)) return;
+      var now = Date.now();
+      if (now - (_scrollLast.get(n) || 0) > 150) processEv(ev, $(n), "scroll-start");
+      _scrollLast.set(n, now);
+      processEv(ev, $(n), "scroll");
+      clearTimeout(_scrollEndT.get(n));
+      _scrollEndT.set(n, setTimeout(function () {
+        var e = _scrollEdges(n);
+        processEv(ev, $(n), "scroll-end");
+        if (e.atTop) processEv(ev, $(n), "scroll-top");
+        if (e.atBottom) processEv(ev, $(n), "scroll-bottom");
+        if (e.atLeft) processEv(ev, $(n), "scroll-left");
+        if (e.atRight) processEv(ev, $(n), "scroll-right");
+      }, 150));
+    })(nodes[i]);
+  }
+}
+
+try {
+  document.addEventListener("scroll", _onAnyScroll, { capture: true, passive: true });
+} catch (e) {
+  document.addEventListener("scroll", _onAnyScroll, true);
+}
+
+/****** @click-toggled — after a toggle attribute on the same element ran ******
+ * 2026-12-01: `tgl`, `t`, `actv`, `actvt` and the nav drawer (`.navTgl`) only
+ * ever changed a class; a view had no way to react to the NEW state except
+ * polling it. `@click-toggled="fn"` fires once the toggle has been applied —
+ * inside the handler `el.hasClass(...)` already reads the new state — with the
+ * usual (ev, el) signature, and `@before-click-toggled` works through
+ * processEv's existing before-guard as every other event does.
+ */
+function fireClickToggled(ev, el) {
+  if (el && el[0] && el[0].getAttribute("@click-toggled") != null) {
+    processEv(ev, el, "click-toggled");
   }
 }
 
@@ -826,7 +921,13 @@ $("body").on("click touch", "[close-modal]", function (ev) {
   var modalOwner = $("[modal][data-modal=" + id + "]");
   if (el.hasAttr("stop")) ev.stopPropagation();
   ev.preventDefault();
-  if (modalOwner.hasAttr("@modal-beforeclose")) {
+  // 2026-12-02: the reference's own example puts @modal-beforeclose / @modal-close on a close
+  // button INSIDE the modal, but both were read only from the opener ([modal] + data-modal), so
+  // that shape was silently ignored — measured: the inner beforeclose was never called and the
+  // inner @modal-close never fired. The close element's own attribute now wins; the opener's
+  // stays the fallback, so existing markup keeps working.
+  var _bcOwner = el.hasAttr("@modal-beforeclose") ? el : modalOwner;
+  if (_bcOwner.hasAttr("@modal-beforeclose")) {
     try {
       // 2026-09-23: rewritten via evalEvAttr() (the real, established
       // handler-resolution mechanism every other @-attribute in this
@@ -842,13 +943,14 @@ $("body").on("click touch", "[close-modal]", function (ev) {
       // (ev, el, modalOwner) argument shape the old code passed) and
       // falls through to a real scoped-expression eval for the
       // parameterized form, matching @click/@sort/etc.
-      let _bv = modalOwner.attr("@modal-beforeclose");
+      let _bv = _bcOwner.attr("@modal-beforeclose");
       let _result = evalEvAttr(_bv, ev, el, "modal-beforeclose", modalOwner);
       if (_result === false) return;
     } catch (e) { }
   }
-  if (modalOwner.hasAttr("@modal-close")) {
-    modalOwner.trigger("modal-close", [
+  var _mcOwner = el.hasAttr("@modal-close") ? el : modalOwner;
+  if (_mcOwner.hasAttr("@modal-close")) {
+    _mcOwner.trigger("modal-close", [
       modal,
       function (res) {
         if (res === false) return;
@@ -1272,6 +1374,7 @@ $("body").on("click touch", "[tgl]", function (e) {
   if (el.hasAttr("econfirm")) eval(el.attr("econfirm"));
   el.toggleClass(el.attr("tgl"));
   el.toggleClass("toggled");
+  fireClickToggled(e, el);
   if (el.hasAttr("stop")) e.stopPropagation();
 });
 
@@ -1282,6 +1385,7 @@ $("body").on("click touch", "[t]", function (e) {
   if (el.hasAttr("econfirm")) eval(el.attr("econfirm"));
   $(el.attr("t")).toggleClass(tcn);
   el.toggleClass("toggled");
+  fireClickToggled(e, el);
   if (el.hasAttr("stop")) e.stopPropagation();
 });
 
@@ -1289,6 +1393,7 @@ $("body").on("click touch", "[actv]", function (e) {
   let el = $(this);
   if (el.attr("actv") != "") $(el.attr("actv")).removeClass("active");
   el.addClass("active");
+  fireClickToggled(e, el);
   if (el.hasAttr("stop")) e.stopPropagation();
 });
 
@@ -1297,6 +1402,7 @@ $("body").on("click touch", "[actvt]", function (e) {
   if (el.attr("actvt") != "") $(el.attr("actvt")).removeClass("active");
   if (el.hasClass("active")) el.removeClass("active");
   else el.addClass("active");
+  fireClickToggled(e, el);
   if (el.hasAttr("stop")) e.stopPropagation();
 });
 

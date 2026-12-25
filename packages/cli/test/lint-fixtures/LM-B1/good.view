@@ -1,0 +1,12 @@
+<div class="p20">
+  <div :for="rows as row">${row.name}</div>
+</div>
+<script>
+  const rows = [];
+  function load() {
+    if (!rx.isLoggedIn()) return;
+    rx.get('/Classes/Products').then(function (r) { rows = r.results; refresh('rows'); });
+  }
+  load();
+  return { rows };
+</script>

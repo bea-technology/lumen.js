@@ -622,36 +622,189 @@ if (localStorage.getItem("_rx") === null)
 // same (already-current) value. The identity check catches that second
 // pass and stops there.
 var _globalsBackingValue;
+// 2026-12-10 (Chrome freeze, owner): one bare `globals = {...}` reassignment (project index.js, a view's own script,
+// setGlobals-style resets) must cost ONE pass, not two. _onGlobalsDeepChange() writes _vt.Global.vars.globals, and
+// _dispatchVarsUpdate() mirrors EVERY Global var back onto window[varName] — for "globals" that re-enters this setter.
+// The identity check below only catches the echo when it carries the SAME object; when the mirror carries a different
+// (but equivalent) store, the old code installed it as a second backing value and fired a second full dirty pass, so
+// repeated reassignments kept re-serialising the whole store (728 KB on console.roxyon.com) and Chrome went
+// "Page Unresponsive". _globalsAssigning makes the setter non-reentrant: a write that arrives while an assignment is
+// being installed is that mirror echo and is dropped. Assignments that are not reentrant behave exactly as before.
+var _globalsAssigning = 0;
 Object.defineProperty(window, 'globals', {
     configurable: true,
     enumerable: true,
     get: function () { return _globalsBackingValue; },
     set: function (v) {
         if (v === _globalsBackingValue) return;
-        _globalsBackingValue = _deepReactive(v, _onGlobalsDeepChange);
-        _onGlobalsDeepChange();
+        if (_globalsAssigning) return;
+        _globalsAssigning++;
+        try {
+            _globalsBackingValue = _deepReactive(v, _onGlobalsDeepChange);
+            _onGlobalsDeepChange();
+        } finally {
+            _globalsAssigning--;
+        }
     }
 });
-function _onGlobalsDeepChange() {
+function _onGlobalsDeepChange(root, key) {
     if (typeof _vt !== 'undefined' && _vt.Global && _vt.Global.vars) {
         _vt.Global.vars.globals = globals;
     }
-    _scheduleGlobalsSave();
+    _markGlobalsDirty(root);
 }
 // V1 wrote `globals` to localStorage whenever it changed (its tick compared it with the last saved copy), so it
-// survived reloads and reached other tabs. V2 had that save commented out. Save on change instead of polling;
-// only a real difference is written, which also stops two tabs echoing each other's `storage` events.
+// survived reloads and reached other tabs. V2 had that save commented out.
+//
+// 2026-12-05 (console freeze, owner): this used to serialise the WHOLE store and compare it with localStorage on
+// every change, on the main thread, coalesced only to the next tick. The console's store reached 728 KB (locale,
+// TLDs, Subscriptions, countries, sections) against a 799-byte user record, so a routine wallet tick that touched
+// two fields re-serialised all of it — repeatedly — and the tab stopped answering. Now a change marks only the
+// top-level key that owns it (_deepReactive passes that key), the flush runs when the browser is idle, it serialises
+// just the dirty keys, reuses the cached JSON of every other key, and writes only when the assembled blob really
+// differs from what is stored. The stored format is unchanged: one `globals` JSON blob, same keys in the same order,
+// so reloads and other tabs behave exactly as before.
 var _globalsSaveQueued = false;
+var _globalsDirty = null;
+var _globalsAllDirty = false;
+var _globalsKeyJson = null;
+var _globalsLastJson = null;
+var _globalsQueue = null;
+var _globalsQueuePos = 0;
+var _globalsRebuild = false;
+var _globalsSliceMs = 6;
+var _globalsSaveStats = { flushes: 0, keys: 0, bytes: 0, ms: 0, worstMs: 0, lastAt: 0 };
+function _globalsNow() {
+    return (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+}
+function _jsonOrNull(v) {
+    try { var s = JSON.stringify(v); return s === undefined ? "null" : s; } catch (e) { return "null"; }
+}
+function _globalsRecordSave(count, bytes, t0) {
+    var st = _globalsSaveStats;
+    var ms = _globalsNow() - t0;
+    st.flushes++; st.keys += count; st.bytes += bytes; st.ms += ms;
+    if (ms > st.worstMs) st.worstMs = ms;
+    st.lastAt = Date.now();
+}
+function _markGlobalsDirty(root) {
+    if (root === undefined || root === null) {
+        // 2026-12-10 (Chrome freeze, owner): a bare `globals = {...}` lands here with no key. It used to only set this
+        // flag, so the very next _flushGlobals() JSON.stringify'd EVERY top-level key AND read+wrote the whole
+        // localStorage blob (728 KB on console.roxyon.com) in ONE synchronous task. Reassignments that keep coming
+        // (view code, setGlobals-style resets, the Global mirror) then stack 10-100 ms+ main-thread tasks with no idle
+        // gap, which is exactly Chrome's "Page Unresponsive". The rebuild is now queued and spread over _globalsSliceMs
+        // idle slices in _flushGlobals(): same stored bytes, same order, no single task doing all of it.
+        _globalsAllDirty = true;
+        _globalsRebuild = true;
+    } else {
+        if (!_globalsDirty) _globalsDirty = {};
+        _globalsDirty[root] = 1;
+    }
+    _scheduleGlobalsSave();
+}
 function _scheduleGlobalsSave() {
     if (_globalsSaveQueued) return;
     _globalsSaveQueued = true;
-    setTimeout(function () {
-        _globalsSaveQueued = false;
-        try {
-            var json = JSON.stringify(_globalsBackingValue === undefined ? {} : _globalsBackingValue);
-            if (localStorage.getItem("globals") !== json) localStorage.setItem("globals", json);
-        } catch (e) { /* storage full, blocked, or a value JSON cannot encode */ }
-    }, 0);
+    var run = function () { _globalsSaveQueued = false; _flushGlobals(); };
+    if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 1000 });
+    else setTimeout(run, 0);
+}
+function _globalsAssembled(store) {
+    var parts = [];
+    for (var k in store) {
+        if (!Object.prototype.hasOwnProperty.call(store, k)) continue;
+        var s = _globalsKeyJson[k];
+        parts.push(JSON.stringify(k) + ":" + (s === undefined ? "null" : s));
+    }
+    return "{" + parts.join(",") + "}";
+}
+function _writeGlobals(json) {
+    if (_globalsLastJson === json) return;
+    if (localStorage.getItem("globals") !== json) localStorage.setItem("globals", json);
+    _globalsLastJson = json;
+}
+function _flushGlobals(force) {
+    var t0 = _globalsNow();
+    try {
+        var store = _globalsBackingValue === undefined ? {} : _globalsBackingValue, count = 0, bytes = 0, k;
+        // force = the page is being hidden, so an idle slice will never come: finish the rebuild now.
+        var deadline = force ? Infinity : t0 + _globalsSliceMs;
+        if (!_globalsKeyJson) { _globalsAllDirty = true; _globalsRebuild = true; }
+        if (_globalsRebuild && !_globalsQueue) {
+            _globalsRebuild = false;
+            _globalsAllDirty = false;
+            _globalsDirty = null;
+            _globalsKeyJson = {};
+            _globalsQueue = [];
+            _globalsQueuePos = 0;
+            for (k in store) {
+                if (!Object.prototype.hasOwnProperty.call(store, k)) continue;
+                _globalsQueue.push(k);
+            }
+        }
+        if (_globalsQueue) {
+            for (; _globalsQueuePos < _globalsQueue.length; _globalsQueuePos++) {
+                k = _globalsQueue[_globalsQueuePos];
+                if (Object.prototype.hasOwnProperty.call(store, k)) {
+                    var s = _jsonOrNull(store[k]);
+                    _globalsKeyJson[k] = s; count++; bytes += s.length;
+                } else delete _globalsKeyJson[k];
+                if (_globalsNow() >= deadline) { _globalsQueuePos++; break; }
+            }
+            if (_globalsQueuePos < _globalsQueue.length) {
+                _globalsRecordSave(count, bytes, t0);
+                _scheduleGlobalsSave();
+                return;
+            }
+            _globalsQueue = null;
+            _globalsQueuePos = 0;
+            var late = _globalsDirty;
+            _globalsDirty = null;
+            if (late) {
+                for (k in late) {
+                    if (!Object.prototype.hasOwnProperty.call(late, k)) continue;
+                    if (Object.prototype.hasOwnProperty.call(store, k)) {
+                        var s3 = _jsonOrNull(store[k]);
+                        _globalsKeyJson[k] = s3; count++; bytes += s3.length;
+                    } else delete _globalsKeyJson[k];
+                }
+            }
+            _globalsRecordSave(count, bytes, t0);
+            _writeGlobals(_globalsAssembled(store));
+            if (_globalsAllDirty) { _globalsRebuild = true; _globalsAllDirty = false; _scheduleGlobalsSave(); }
+            return;
+        }
+        var dirty = _globalsDirty;
+        _globalsDirty = null;
+        if (!dirty) return;
+        var hit = false;
+        for (k in dirty) {
+            if (!Object.prototype.hasOwnProperty.call(dirty, k)) continue;
+            hit = true;
+            if (Object.prototype.hasOwnProperty.call(store, k)) {
+                var s2 = _jsonOrNull(store[k]);
+                _globalsKeyJson[k] = s2; count++; bytes += s2.length;
+            } else delete _globalsKeyJson[k];
+        }
+        if (!hit) return;
+        _globalsRecordSave(count, bytes, t0);
+        _writeGlobals(_globalsAssembled(store));
+    } catch (e) { /* storage full, blocked, or a value JSON cannot encode */ }
+}
+// The counters the freeze trap (and any site) can read: what the store save actually cost.
+try { if (typeof window !== "undefined") window.__lmGlobalsSave = _globalsSaveStats; } catch (e) { }
+// A page that is being left or hidden must not lose its last change to the idle timer, and a rebuild that is still
+// waiting for its next idle slice must be finished now.
+if (typeof addEventListener === "function") {
+    addEventListener("pagehide", function () {
+        if (_globalsSaveQueued || _globalsRebuild || _globalsQueue) { _globalsSaveQueued = false; _flushGlobals(true); }
+    });
+    addEventListener("visibilitychange", function () {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden" && (_globalsSaveQueued || _globalsRebuild || _globalsQueue)) {
+            _globalsSaveQueued = false; _flushGlobals(true);
+        }
+    });
 }
 globals = clone(JSON.parse(localStorage.getItem("globals")));
 let _rx = clone(JSON.parse(localStorage.getItem("_rx")));
@@ -1352,6 +1505,16 @@ var getLocation = function (href) {
 };
 
 function getURLNodes() {
+    // A page normally gets its Base from Reactor(). But appSettings can exist without one
+    // (appSettings assigned by hand or by a test harness before Reactor() runs) — then
+    // `appSettings.Base.replace(...)` threw "Cannot read properties of undefined (reading
+    // 'replace')" from _lumenReadyHandler on page load. Fall back to the same default Reactor()
+    // computes (page origin, plus subDirectory when set) instead of crashing.
+    if (!appSettings.Base) {
+        var _baseLoc = window.location;
+        appSettings.Base = _baseLoc.protocol + "//" + _baseLoc.host + "/";
+        if (appSettings.subDirectory) appSettings.Base += appSettings.subDirectory + "/";
+    }
     appSettings.Base = appSettings.Base.replace(
         new RegExp("[" + "/" + "]+$"),
         ""
@@ -2089,6 +2252,12 @@ function renderPlugins() {
                             window[ofs](f, formDataMapped);
                         }
                     }
+                    // 2026-12-02: a form marked `reset` never cleared anything — the attribute was
+                    // only ever passed to ajaxForm() as clearForm/resetForm, options the lightweight
+                    // ajaxForm shim does not implement (measured: the field kept its typed value).
+                    // Clear it here instead: the one point reached only after checkFormInputs()
+                    // passed and the o-sub handler ran, so a blocked submit leaves the values alone.
+                    if (f.hasAttr("reset")) { try { f[0].reset(); } catch (e) { } }
                     return false;
                 },
                 clearForm: reset,
@@ -3044,13 +3213,25 @@ function avc(t, n, o, d = null) {
 // element) on every globalWatch()/reloads() — about half of all script time on a big console.roxyon.com page.
 // Engine-created elements are indexed by @-name when createEl() wires their events (_lmIndexAtEl); raw HTML that
 // carries real @ attributes is found with one native selector query.
-var _lmAtIndex = new Map();
+// 2026-12-07: the index holds WEAK references. It used to hold every indexed element strongly and prune only past
+// 5000 per name, so each page change left its whole old view alive (element -> _ownerRe -> effects -> every node of
+// that view): ~1,400 DOM nodes per chat switch on roxyon-ui, ~800 per page on lumenjs.com, never collected, and tabs
+// slowed until they froze after a while. A persistent widget's detached DOM stays reachable through the widget itself,
+// so its entries survive; a dead view's elements are collected and their entries dropped here.
+var _lmAtIndex = new Map();          // @-name -> Set of WeakRef(element)
+var _lmAtRefs = new WeakMap();       // element -> { ref: WeakRef, names: {@-name: 1} }
+function _lmAtRef(el) {
+    return (typeof WeakRef === 'function') ? new WeakRef(el) : { deref: function () { return el.isConnected ? el : undefined; } };
+}
 function _lmIndexAtEl(el, name) {
     var set = _lmAtIndex.get(name);
     if (!set) { set = new Set(); _lmAtIndex.set(name, set); }
-    set.add(el);
-    // Detached elements are kept (a persistent widget's DOM can be re-attached); prune only if the set grows large.
-    if (set.size > 5000) set.forEach(function (e) { if (!e.isConnected) set.delete(e); });
+    var rec = _lmAtRefs.get(el);
+    if (!rec) { rec = { ref: _lmAtRef(el), names: {} }; _lmAtRefs.set(el, rec); }
+    if (rec.names[name]) return;
+    rec.names[name] = 1;
+    set.add(rec.ref);
+    if (set.size > 256 && (set.size & 63) === 0) set.forEach(function (r) { if (!r.deref()) set.delete(r); });
 }
 function _findByAtAttrNames(names) {
     var out = [];
@@ -3058,7 +3239,9 @@ function _findByAtAttrNames(names) {
     for (var j = 0; j < names.length; j++) {
         var set = _lmAtIndex.get(names[j]);
         if (!set) continue;
-        set.forEach(function (el) {
+        set.forEach(function (r) {
+            var el = r.deref();
+            if (!el) { set.delete(r); return; }
             if (seen.has(el) || !el.isConnected) return;
             if (el.events && el.events[names[j]] != null) { seen.add(el); out.push(el); }
         });
@@ -3352,16 +3535,21 @@ function loadPics() {
     });
 }
 
+// 2026-12-23, real bug (a private preview opened from Instagram was blank): this built JSON text by hand, so any address
+// whose query was not plain key=value pairs threw inside renderView() and the page stayed empty: `?igsh=MzRl==` (every
+// link shared from Instagram), `?ref`, `?a=1&`, a stray `%`. It never throws now; what already worked reads the same.
 function paraToObj(para) {
-    if (para == "") return JSON.parse("{}");
-    return JSON.parse(
-        '{"' +
-        decodeURI(para)
-            .replace(/"/g, '\\"')
-            .replace(/&/g, '","')
-            .replace(/=/g, '":"') +
-        '"}'
-    );
+    var out = {};
+    String(para ?? "").split("&").forEach(function (part) {
+        if (!part) return;
+        var at = part.indexOf("=");
+        var read = function (v) {
+            try { return decodeURI(v); } catch (x) { return v; }
+        };
+        var key = read(at < 0 ? part : part.slice(0, at));
+        if (key && key !== "__proto__") out[key] = at < 0 ? "" : read(part.slice(at + 1));
+    });
+    return out;
 }
 
 function getBind(b, d) {
@@ -3833,10 +4021,16 @@ var cookies = new Proxy(_cookies, {
         return target.setItem(key, value);
     },
     deleteProperty(target, key) {
-        if (!(key in target)) {
+        // 2026-12-02 (owner, measuring item 10): this was inverted — a cookie NAME is never a member of the API
+        // object, so `key in target` was false for exactly the keys that should be deletable, the trap returned
+        // false, and `delete cookies.token` deleted nothing (silently in sloppy mode, a TypeError in strict).
+        // Measured: document.cookie still held the cookie after the delete, while cookies.removeItem() worked.
+        // Refuse only the API's own methods; everything else goes to removeItem.
+        if (key in target) {
             return false;
         }
-        return target.removeItem(key);
+        target.removeItem(key);
+        return true;
     },
     ownKeys(target) {
         return target.keys();

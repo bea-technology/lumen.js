@@ -1,0 +1,4 @@
+<div view="admin/{{ admRoute }}"></div>
+<script>
+    var admRoute = String(location.pathname).split("/")[2] || "";
+</script>

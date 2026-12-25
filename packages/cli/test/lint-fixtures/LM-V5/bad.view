@@ -1,0 +1,4 @@
+<div view="chatbox" @init="chatData"></div>
+<script>
+    async function chatData() { return { chatId: nodes[1] }; }
+</script>

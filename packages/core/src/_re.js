@@ -19,6 +19,48 @@ var cl = console.log;
 // _lm.prototype.applyTextEffect for where this is used.
 var LumenJS_HTML_SNIFF_RE = /([&][a-zA-Z]*[;]+)|<\/?[a-z][\s\S]*>/im;
 
+// Splits a condition on `op` ('||' or '&&') where it stands outside quotes and brackets. null = it holds a top-level ternary.
+function splitTopLevel(expr, op) {
+    const out = [];
+    let depth = 0, quote = '', from = 0;
+    for (let i = 0; i < expr.length; i++) {
+        const c = expr[i];
+        if (quote) {
+            if (c === '\\') i++;
+            else if (c === quote) quote = '';
+        } else if (c === '"' || c === "'" || c === '`') quote = c;
+        else if (c === '(' || c === '[' || c === '{') depth++;
+        else if (c === ')' || c === ']' || c === '}') depth--;
+        else if (depth === 0) {
+            if (c === '?' && (expr[i + 1] === '?' || (expr[i + 1] === '.' && !/[0-9]/.test(expr[i + 2])))) i++;
+            else if (c === '?') return null;
+            else if (expr.startsWith(op, i)) {
+                out.push(expr.slice(from, i).trim());
+                from = i + 2;
+                i++;
+            }
+        }
+    }
+    out.push(expr.slice(from).trim());
+    return out;
+}
+
+// A view's <settings>: an object literal `{ layout: "app" }`, or the short form the guide shows, `layout: app, requireAuth:
+// true` (bare words are text). The short form used to fail quietly and the page got the default layout (2.14.1).
+function parseViewSettings(text) {
+    text = String(text || '').trim();
+    if (text.charAt(0) === '{') return eval('(' + text.replace(/;\s*$/, '') + ')');
+    const out = {};
+    for (const part of text.split(/[,;\n]/)) {
+        const m = part.trim().match(/^["']?([\w$-]+)["']?\s*:\s*(.*)$/);
+        if (!m) continue;
+        const v = m[2].trim();
+        out[m[1]] = v === 'true' ? true : v === 'false' ? false : v === 'null' ? null
+            : /^-?\d+(\.\d+)?$/.test(v) ? Number(v) : v.replace(/^(["'`])(.*)\1$/, '$2');
+    }
+    return out;
+}
+
 class _v {
     static name;
     static type;
@@ -553,29 +595,48 @@ function touch(name) {
 // not fine-grained per-field tracking (the only real consumer is a full
 // re-render of whatever currently reads the var as a whole).
 var _deepReactiveCache = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
-function _deepReactive(obj, onChange) {
+// 2026-12-05 (console freeze): the cache above is keyed by the object, so a proxy has to remember WHICH top-level
+// `globals` key owns it. Without that, a nested change could only say "something in globals changed", and the save
+// in vendor/reconnecting-websocket.js had to re-serialise the WHOLE store (728 KB on the console) to find out what —
+// on the main thread, on every change. With the owner key known, that save serialises just the changed key.
+// onChange(ownerKey, key) is the new signature; onChange() callers that ignore arguments still work unchanged.
+var _deepReactiveRoot = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+function _deepReactive(obj, onChange, _rk) {
     if (obj === null || typeof obj !== 'object') return obj;
-    if (_deepReactiveCache && _deepReactiveCache.has(obj)) return _deepReactiveCache.get(obj);
+    if (_deepReactiveCache && _deepReactiveCache.has(obj)) {
+        // Same object reached through a different top-level key: give that path its own (uncached) proxy rather than
+        // reporting its changes against the wrong key — a wrong key would leave the real one's cached JSON stale.
+        if (_deepReactiveRoot && _rk !== void 0 && _deepReactiveRoot.get(obj) !== _rk) {
+            return _deepReactiveMake(obj, onChange, _rk, false);
+        }
+        return _deepReactiveCache.get(obj);
+    }
+    return _deepReactiveMake(obj, onChange, _rk, true);
+}
+function _deepReactiveMake(obj, onChange, _rk, remember) {
     var proxy = new Proxy(obj, {
         get(target, key) {
             var v = target[key];
             if (v !== null && typeof v === 'object' && typeof key !== 'symbol') {
-                return _deepReactive(v, onChange);
+                return _deepReactive(v, onChange, _rk === void 0 ? key : _rk);
             }
             return v;
         },
         set(target, key, value) {
             target[key] = value;
-            onChange();
+            onChange(_rk === void 0 ? key : _rk, key);
             return true;
         },
         deleteProperty(target, key) {
             if (key in target) delete target[key];
-            onChange();
+            onChange(_rk === void 0 ? key : _rk, key);
             return true;
         }
     });
-    if (_deepReactiveCache) _deepReactiveCache.set(obj, proxy);
+    if (remember && _deepReactiveCache) {
+        _deepReactiveCache.set(obj, proxy);
+        if (_deepReactiveRoot) _deepReactiveRoot.set(obj, _rk);
+    }
     return proxy;
 }
 
@@ -586,6 +647,26 @@ function _deepReactive(obj, onChange) {
 // which, in practice, is document order (renderView()'s layout branch walks
 // `hstL.regions`, itself built in document order by fcs.js's
 // annotateLayoutRegions()).
+// 2026-12-02 (owner, found testing routing): a route change never reached a widget. `nodes` — like every other
+// piece of route data — is a plain variable reassigned by getURLNodes(), not a proxied reactive var, so no
+// reactive dispatch fires for it; a view hides that because it is re-rendered wholesale on navigation, while a
+// persistent widget is deliberately left alone (its DOM and its state must survive). The result: a nav widget's
+// `{{ nodes[0] }}` kept naming the page it was first mounted on. update() re-runs ONLY the effects registered
+// under that name — the mustaches that actually read it — so the widget's DOM, variables and handlers are
+// untouched: no flicker, no reset, and `tick` still fires, as after any other re-render.
+// Shell slots: each `[slot="name"]` element's own default content, captured once per layout mount (see the slot
+// pass in renderView). Reset whenever the layout is swapped, because that brings fresh elements with it.
+var _lmLayoutSlotDefaults = {};
+
+function _lmRefreshWidgetRouteEffects(w) {
+    if (!w || !w._re || !w._re._effects) return;
+    const routeKeys = ['nodes', 'View'];
+    for (let i = 0; i < routeKeys.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(w._re._effects, routeKeys[i])) continue;
+        try { w._re.update(routeKeys[i]); } catch (e) { cl(e); }
+    }
+}
+
 function _lookupInWidgets(name) {
     for (const wname in _vt.Widgets) {
         if (_vt.Widgets[wname].vars.hasOwnProperty(name)) return _vt.Widgets[wname].vars[name];
@@ -1161,12 +1242,19 @@ class _lm {
         }
     }
 
-    // V1 rule, kept for V1 sites: a leading '!' negates the WHOLE rest of the condition (`!a == 'x'` is
-    // `!(a == 'x')`, not JS's `(!a) == 'x'`), and a condition that throws counts as false before the
-    // negation, so `!list[0].hasOwnProperty('id')` is true while `list` is still empty.
+    // A leading '!' negates the whole FIRST term, the V1 way (`!kind == 'x'` is `!(kind == 'x')`, and a term that throws
+    // counts as false before the negation, so `!list[0].hasOwnProperty('id')` is true while `list` is still empty). It stops at a top-level `&&`, `||` or `?` (2.14.1): `!loading && rows.length`
+    // was read as `!(loading && rows.length)` on every page that wrote it.
     _evalCondition(expr) {
         if (typeof expr === 'string' && expr.charAt(0) === '!') {
-            return !this.evalExp(expr.substring(1), this.reactiveVariables);
+            const any = splitTopLevel(expr, '||');
+            if (any === null) return this.evalExp(expr, this.reactiveVariables); // a ternary: plain JavaScript
+            for (let i = 0; i < any.length; i++) {
+                if (splitTopLevel(any[i], '&&').every((term, j) => i === 0 && j === 0
+                    ? !this.evalExp(term.substring(1), this.reactiveVariables)
+                    : this.evalExp(term, this.reactiveVariables))) return true;
+            }
+            return false;
         }
         return this.evalExp(expr, this.reactiveVariables);
     }
@@ -2286,10 +2374,9 @@ class _lm {
                     // A :for row keeps its alias/index on its section view's vars (vrs is still empty while the
                     // row's own elements are being created), so hand over both.
                     let _rowScope = Object.assign({}, (this.view && this.view.type === 'section' && this.view.vars) || {}, this.vrs || {});
-                    let _initResult = evalEvAttr(_initAttr, { cType: 'init' }, $(_el), 'init', _rowScope);
-                    if (_initResult && typeof _initResult === 'object' && typeof _initResult.then !== 'function') {
-                        Object.assign(_el.vars, _initResult);
-                    }
+                    // 2026-12-02: handed to a function that can wait for the handler to exist — see
+                    // _applySubviewInit()'s own comment (first paint used to render with no data).
+                    _applySubviewInit(_el, _initAttr, _rowScope);
                 }
             }
             this.view.views.push(_el);
@@ -2662,9 +2749,7 @@ class _lm {
                             requireAuth: false,
                         };
                         try {
-                            let settingsC = doc.children[0].content;
-                            let settings = {};
-                            eval("settings = " + settingsC + ";");
+                            let settings = parseViewSettings(doc.children[0].content);
                             if (settings) {
                                 if (settings.layout == null) settings.layout = "default";
                                 if (settings.requireAuth == null) settings.requireAuth = false;
@@ -3173,6 +3258,46 @@ async function fireRenderHook(cx, n, containerEl, extra) {
         try { return await result; } catch (e) { return undefined; }
     }
     return result;
+}
+
+// 2026-12-02 (owner, found measuring item 5 of the reference): `@init` on a sub-view mount was evaluated inside
+// createEl(), while the view's own <script> had not run yet — so a handler defined in THAT script was still
+// undefined, the mount rendered once with no data (`{{ label }}` stayed literal text), and only a later render
+// picked it up. Real first-paint bug: every freshly loaded page using @init showed it. Same ordering gap
+// `@after-render` was fixed for (see _mountHookReady/_flushMountHooks below); same shape of fix here: a bare
+// handler name that does not exist yet is retried for ~2s, then its data is handed over and the sub-view's
+// mustaches that read those keys are repainted — the same targeted update a reactive var write does, so nothing
+// else in the sub-view is rebuilt and its own state survives.
+function _initNameReady(el, name) {
+    if (typeof window[name] === 'function') return true;
+    for (let e = el._ownerRe, n = 0; e && e.view && n < 50; e = e.view._pv, n++) {
+        if (e.view.fns && typeof e.view.fns[name] === 'function') return true;
+    }
+    return false;
+}
+
+function _applySubviewInit(el, attr, rowScope, tries) {
+    // A bare handler name that does not exist yet (the host view's <script> has not run) is waited for WITHOUT being
+    // evaluated: evaluating it would log a bogus "is not defined" warning on every first paint.
+    const _bare = (typeof attr === 'string' && /^\s*[A-Za-z_$][\w$]*\s*$/.test(attr)) ? attr.trim() : null;
+    if (_bare && !_initNameReady(el, _bare)) {
+        if ((tries || 0) >= 40) return;
+        // The first few retries run on the next task, not after 50ms: the host view's script is running in this very
+        // pass, so the data is usually there one task later — that keeps the un-painted gap to a single frame.
+        setTimeout(function () { _applySubviewInit(el, attr, rowScope, (tries || 0) + 1); }, (tries || 0) < 5 ? 0 : 50);
+        return;
+    }
+    let result = evalEvAttr(attr, { cType: 'init' }, $(el), 'init', rowScope || {});
+    if (result && typeof result === 'object' && typeof result.then !== 'function') {
+        Object.assign(el.vars, result);
+        if (el._re) {
+            for (const k in result) {
+                try { el._re.update(k); } catch (e) { cl(e); }
+            }
+        }
+        return;
+    }
+    // Not an object: an inline expression, or a handler that exists and simply returns nothing. Neither is waited on.
 }
 
 // 2026-10-08: a mount `@after-render` used to fire inside createEl(), while the element was still detached and
@@ -4115,17 +4240,23 @@ async function renderView(n, isSub, d, type = 'views', viewsArr, scopeBase = ["V
                                 w._resolvedFile = resolvedFile;
                             }
                         }
-                    } else if (layoutJustSwapped && w._re) {
-                        // Same widget as before, but the layout element it
-                        // lives in was just replaced wholesale — reattach
-                        // the EXISTING rendered nodes (.html() moves real
-                        // node references, same as [body]/[slot] below,
-                        // it doesn't clone) rather than re-rendering. The
-                        // widget's own state (w.vars/.fns/.views) never
-                        // lived on the old DOM to begin with, so nothing
-                        // was lost — only the attachment point needed
-                        // fixing up.
-                        $('[' + regionName + ']').html(w._re._RealDOM);
+                    } else if (w._re) {
+                        if (layoutJustSwapped) {
+                            // Same widget as before, but the layout element it
+                            // lives in was just replaced wholesale — reattach
+                            // the EXISTING rendered nodes (.html() moves real
+                            // node references, same as [body]/[slot] below,
+                            // it doesn't clone) rather than re-rendering. The
+                            // widget's own state (w.vars/.fns/.views) never
+                            // lived on the old DOM to begin with, so nothing
+                            // was lost — only the attachment point needed
+                            // fixing up.
+                            $('[' + regionName + ']').html(w._re._RealDOM);
+                        }
+                        // 2026-12-02 (owner, testing routing): the region's own resolution did not change, but
+                        // the ROUTE did — `nodes` was just reassigned and the widget is never re-rendered, so its
+                        // route mustaches have to be re-evaluated explicitly. See _lmRefreshWidgetRouteEffects().
+                        _lmRefreshWidgetRouteEffects(w);
                     }
                     // else: nothing changed and the layout didn't just
                     // swap — this region's DOM/state is left completely
@@ -4149,11 +4280,34 @@ async function renderView(n, isSub, d, type = 'views', viewsArr, scopeBase = ["V
                 // have that optional region) — $('[slot="x"]') matching
                 // nothing is real jQuery/dom-shim behavior already, not a
                 // new case to handle.
-                if (_re.view._slots) {
-                    for (const slotName in _re.view._slots) {
-                        if (Object.prototype.hasOwnProperty.call(_re.view._slots, slotName)) {
-                            $('[slot="' + slotName + '"]').html(_re.view._slots[slotName]);
-                        }
+                // 2026-12-02 (owner, measuring item 6 of the reference): a slot is the LAYOUT's element with the
+                // view's content added after its own default content — and it has to go back to that default when
+                // the NEXT view declares no slot. It never did: the shell is only re-rendered when the layout name
+                // changes, so the previous page's pane stayed in the layout for good (measured: /s2 kept /s1's
+                // `side-A` in the aside). Each shell slot's own default is captured once per layout mount, then the
+                // element is rebuilt on every render as default + this view's content (cloned, because the previous
+                // render's nodes now live in the DOM).
+                if (layoutJustSwapped) _lmLayoutSlotDefaults = {};
+                const _slotEls = document.querySelectorAll('[slot]');
+                for (let _si = 0; _si < _slotEls.length; _si++) {
+                    const _se = _slotEls[_si];
+                    if (_se.closest && _se.closest('[body]')) continue;
+                    const _sn = _se.getAttribute('slot');
+                    if (!Object.prototype.hasOwnProperty.call(_lmLayoutSlotDefaults, _sn)) {
+                        _lmLayoutSlotDefaults[_sn] = Array.prototype.slice.call(_se.childNodes).map(function (n) { return n.cloneNode(true); });
+                    }
+                }
+                const _filledSlots = _re.view._slots || {};
+                for (const _slotName in _lmLayoutSlotDefaults) {
+                    if (!Object.prototype.hasOwnProperty.call(_lmLayoutSlotDefaults, _slotName)) continue;
+                    let _add = Object.prototype.hasOwnProperty.call(_filledSlots, _slotName) ? _filledSlots[_slotName] : [];
+                    if (_add && _add.length === undefined) _add = [_add];
+                    const _targets = document.querySelectorAll('[slot="' + _slotName + '"]');
+                    for (let _ti = 0; _ti < _targets.length; _ti++) {
+                        const _te = _targets[_ti];
+                        if (_te.closest && _te.closest('[body]')) continue;
+                        const _parts = _lmLayoutSlotDefaults[_slotName].map(function (n) { return n.cloneNode(true); }).concat(_add);
+                        $(_te).html(_parts);
                     }
                 }
 

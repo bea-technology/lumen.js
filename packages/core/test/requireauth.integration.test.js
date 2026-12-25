@@ -34,6 +34,10 @@ _vcD = window.__payload;
 _csswrk.isStarted = function () { return true; };
 window.__loggedIn = false;
 appSettings = { App: "[app]", defaultView: "__no_such_view_for_test_harness__", authView: "login", auth: function () { return window.__loggedIn; } };
+// 2026-12-16 (D-20261216-08): getURLNodes() now falls back to window.location when appSettings.Base is unset, so the
+// page-load ready handler no longer dies there and does navigate to the URL's view — a second renderView() that
+// overwrites View.props. This test calls renderView() itself, so the handler's navigation is stubbed out.
+goToNode = function () {};
 renderView('secret', false, {});
 `);
 

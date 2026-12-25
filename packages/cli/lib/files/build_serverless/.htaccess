@@ -8,8 +8,27 @@ RewriteRule .* https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 #RewriteCond %{HTTP_HOST} !^www\. [NC]
 #RewriteRule .* https://www.%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
 
+# /about -> /about.html: the build writes a static copy of every page (its title, description, JSON-LD and text) for
+# crawlers and AI agents that do not run JavaScript (seo-files.js writeGeoFiles). Real files and folders are served
+# as they are; a page with no static copy falls through to the single page app below.
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_URI} !\.[a-zA-Z0-9]+$
+RewriteCond %{REQUEST_FILENAME} !\.html$
+RewriteRule ^(.+[^/])/?$ /$1.html [L]
+
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteCond %{REQUEST_FILENAME} !-d
 RewriteCond %{REQUEST_URI} !index
 RewriteRule ^(.*)$ ./index.html [QSA,L]
 </IfModule>
+
+# The build stamp the open page asks for to notice a new deploy: never cached.
+<Files "app-version.json">
+  <IfModule mod_headers.c>
+    Header set Cache-Control "no-store, max-age=0, must-revalidate"
+  </IfModule>
+  <IfModule mod_expires.c>
+    ExpiresActive Off
+  </IfModule>
+  ForceType application/json
+</Files>

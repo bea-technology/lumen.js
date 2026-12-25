@@ -1,0 +1,4 @@
+<p id="msg"></p>
+<script>
+    function say(t) { var el = document.getElementById("msg"); el.textContent = t; el.hidden = false; }
+</script>

@@ -1,0 +1,5 @@
+<a href="/admin/players" n1="players">Players</a>
+<a href="https://wa.me/966500000000" target="_blank">WhatsApp</a>
+<script>
+    function out() { location.href = "https://example.com"; }
+</script>

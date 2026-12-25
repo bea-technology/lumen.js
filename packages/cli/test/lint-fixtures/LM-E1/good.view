@@ -1,0 +1,1 @@
+<form o-sub="save"><button @mouse-over="hint" @before-click="dirty" @click="save">Save</button></form>

@@ -1,0 +1,4 @@
+<div id="list"></div>
+<script>
+    function draw(rows) { document.getElementById("list").innerHTML = rows.map(function (r) { return "<li>" + r.name + "</li>"; }).join(""); }
+</script>

@@ -1,0 +1,3 @@
+<script>
+    function open(id) { pushURL("/c/" + id); }
+</script>

@@ -1,0 +1,4 @@
+<button @click="go">Players</button>
+<script>
+    function go() { location.href = "/admin/players"; }
+</script>

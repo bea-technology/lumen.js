@@ -38,7 +38,11 @@ const layouts = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/form-s
 const dom = new JSDOM(
     `<!doctype html><body><div app></div><script>${bundleSrc}</script></body>`,
     {
-        url: 'http://127.0.0.1:19998/', runScripts: 'dangerously',
+        // pretendToBeVisual: only then does jsdom provide requestAnimationFrame,
+        // which dom-shim's $.fn.animate() uses. Without it, the page threw
+        // "ReferenceError: requestAnimationFrame is not defined" and the whole
+        // test file died (2026-11-19).
+        url: 'http://127.0.0.1:19998/', runScripts: 'dangerously', pretendToBeVisual: true,
         beforeParse(window) {
             window.URL.createObjectURL = () => 'blob:test';
             window.Worker = function () { this.postMessage = () => { }; this.addEventListener = () => { }; this.terminate = () => { }; };

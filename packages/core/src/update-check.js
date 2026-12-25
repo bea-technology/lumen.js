@@ -1,7 +1,13 @@
 // "A new version is available — Reload" for built apps (ported from console.roxyon.com, 2026-10-02).
-// `lm build` fingerprints the bundle as /js/app.<ms-epoch>.js in index.html. The running page reads its own stamp
-// from its <script src>, then periodically fetches a fresh index.html and compares: a newer stamp means a deploy
-// happened since this tab loaded. Off under `lm serve` (the runtime is /js/lm.js there: no stamp).
+// `lm build` fingerprints the bundle as /js/app.<ms-epoch>.js in index.html AND writes a tiny /app-version.json:
+//
+//     {"build":1797591234567,"version":"2026.12.18.1200"}
+//
+// The running page reads its own stamp from its <script src>, then periodically fetches /app-version.json (about
+// 60 bytes, no-store) and compares: a newer `build` means a deploy happened since this tab loaded. Before 2026-12-18
+// the check downloaded the whole index.html and read the stamp out of it; that check is kept as the fallback for
+// sites built before app-version.json existed (file missing / not JSON), so a half-rolled-out fleet still works.
+// Off under `lm serve` (the runtime is /js/lm.js there: no stamp).
 //
 // Reactor({ updateCheck: false })                 turn it off
 // Reactor({ updateCheck: {
@@ -9,8 +15,9 @@
 //     firstCheckMs: 15000,                        ms before the first check (tests / very fast apps)
 //     message: "A new version is available.",
 //     buttonText: "Reload",
-//     url: "/",                                   page whose HTML carries the current stamp
-//     onUpdate: function (info) { ... }           replaces the built-in bar: info = { current, latest, reload() }
+//     versionUrl: "/app-version.json",            the tiny file; false = skip it and always read the page
+//     url: "/",                                   page whose HTML carries the current stamp (fallback only)
+//     onUpdate: function (info) { ... }           replaces the built-in bar: info = { current, latest, version, reload() }
 // } })
 // Globals: LM_BUILD (this page's stamp, 0 in dev), LM_VERSION ("YYYY.MM.DD.HHMM" UTC, "dev"), lmBuildStamp(),
 // lmCheckForUpdate().
@@ -76,7 +83,7 @@ function _lmShowUpdateBar(opts, latest) {
         } catch (e) { go(); }
     };
     if (typeof opts.onUpdate === 'function') {
-        try { opts.onUpdate({ current: lmBuildStamp(), latest: latest, reload: reload }); } catch (e) { cl(e); }
+        try { opts.onUpdate({ current: lmBuildStamp(), latest: latest, version: _lmVersionOf(latest), reload: reload }); } catch (e) { cl(e); }
         return;
     }
     if (!document.getElementById('lm-update-style')) {
@@ -130,10 +137,8 @@ function _lmAssetSig(html) {
 }
 var _lmBaseSig = null;   // the signature of the HTML this tab was built from (first check that saw the same stamp)
 
-function lmCheckForUpdate() {
-    var build = lmBuildStamp();
-    var opts = _lmUpdateOpts();
-    if (!opts || !build || _lmUpdateShown || typeof fetch !== 'function') return Promise.resolve(false);
+// Old check (sites built before app-version.json): download the page and read the app.<stamp> + asset signature.
+function _lmCheckHtml(build, opts) {
     var url = opts.url || '/';
     return fetch(url + (url.indexOf('?') > -1 ? '&' : '?') + '_v=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' })
         .then(function (r) { return r.ok ? r.text() : ''; })
@@ -150,6 +155,29 @@ function lmCheckForUpdate() {
             return false;
         })
         .catch(function () { return false; });
+}
+
+// The fast check (2026-12-18): one tiny file instead of the whole page. Falls back to _lmCheckHtml when the file is
+// not there (site built before it existed) or is not our JSON (an HTML error page).
+function lmCheckForUpdate() {
+    var build = lmBuildStamp();
+    var opts = _lmUpdateOpts();
+    if (!opts || !build || _lmUpdateShown || typeof fetch !== 'function') return Promise.resolve(false);
+    var vurl = opts.versionUrl === false ? '' : (opts.versionUrl || '/app-version.json');
+    if (!vurl) return _lmCheckHtml(build, opts);
+    return fetch(vurl + (vurl.indexOf('?') > -1 ? '&' : '?') + '_v=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' })
+        .then(function (r) {
+            return r.ok ? r.text() : '';
+        })
+        .then(function (raw) {
+            var j = null;
+            try { j = raw ? JSON.parse(raw) : null; } catch (e) { j = null; }   // an HTML error page: not our JSON
+            if (!j || typeof j !== 'object') return _lmCheckHtml(build, opts);   // no app-version.json yet: read the page as before
+            var latest = parseInt(j.build || j.appVersion || 0, 10) || 0;
+            if (latest > build) { _lmShowUpdateBar(opts, latest); return true; }
+            return false;
+        })
+        .catch(function () { return false; });          // offline / blocked: try again on the next tick
 }
 
 (function () {

@@ -25,7 +25,11 @@ process.chdir(cwd);
 
 const bundleSrc = fs.readFileSync(path.join(__dirname, '../dist/lumenjs-core.js'), 'utf8');
 const dom = new JSDOM(`<!doctype html><body><div app></div><script>${bundleSrc}</script></body>`, {
-    url: 'http://127.0.0.1:19982/', runScripts: 'dangerously',
+    // pretendToBeVisual: only then does jsdom provide requestAnimationFrame,
+    // which dom-shim's $.fn.animate() uses. Without it, the page threw
+    // "ReferenceError: requestAnimationFrame is not defined" and the whole
+    // test file died (2026-11-19).
+    url: 'http://127.0.0.1:19982/', runScripts: 'dangerously', pretendToBeVisual: true,
     beforeParse(window) {
         window.URL.createObjectURL = () => 'blob:test';
         window.Worker = function () { this.postMessage = () => { }; this.addEventListener = () => { }; this.terminate = () => { }; };
@@ -67,6 +71,22 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         win.eval('JSON.stringify(historyStack[1])'));
     check('about view rendered', win.document.getElementById('a') && win.document.getElementById('a').textContent === 'about');
     check('tool.view idiom: previous entry is "home"', win.__aboutBack === 'home', String(win.__aboutBack));
+
+    // Regression (2026-12-16): when appSettings has no Base (set by hand, or by a test harness
+    // instead of Reactor()), _lumenReadyHandler's call to getURLNodes() threw an uncaught
+    // "Cannot read properties of undefined (reading 'replace')" on page load. It must fall back
+    // to the page origin (Reactor's own default) and resolve the route normally.
+    const noBaseResult = win.eval(`(function () {
+        var saved = appSettings.Base;
+        delete appSettings.Base;
+        var out;
+        try { var n = getURLNodes(); out = appSettings.Base + "|" + n[0]; }
+        catch (e) { out = "threw: " + e.message; }
+        appSettings.Base = saved;
+        return out;
+    })()`);
+    check('getURLNodes() with no appSettings.Base falls back to the page origin instead of throwing',
+        noBaseResult === 'http://127.0.0.1:19982|about', String(noBaseResult));
 
     let pass = 0, fail = 0;
     for (const r of results) {

@@ -1,0 +1,1 @@
+<div bind="items"><span>{{ items.length }}</span></div>

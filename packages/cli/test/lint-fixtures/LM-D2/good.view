@@ -1,0 +1,5 @@
+<p :if="msg">{{ msg }}</p>
+<script>
+    var msg = "";
+    function say(t) { msg = t; }
+</script>

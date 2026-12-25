@@ -1,0 +1,5 @@
+<div view="row" @init="rowData"></div>
+<script>
+    sessionStorage.setItem("a", "1");
+    function rowData() { return { item: item }; }
+</script>

@@ -1,0 +1,6 @@
+<div class="p20">
+  <div :for="row as rows" class="row">{{ row.name }}</div>
+</div>
+<script>
+  return { rows: [{ name: 'A' }, { name: 'B' }] };
+</script>

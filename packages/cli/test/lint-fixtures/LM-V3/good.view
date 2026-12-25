@@ -1,0 +1,1 @@
+<ul><li :for="rows as r" tpl="row"></li></ul>

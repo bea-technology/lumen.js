@@ -14,7 +14,6 @@ var cl = console.log;
 
 var cookieParser = require('cookie-parser');
 var expressSession = require('express-session');
-const bodyParser = require('body-parser');
 var multer = require('multer');
 var upload = multer();
 
@@ -205,9 +204,14 @@ app.use('/', async function (req, res, next) {
 });
 app.use('/', express.static(`${process.cwd()}` + path.sep + `src`));
 app.set('etag', false);
-app.use(bodyParser.urlencoded({ extended: true }));
-app.use(bodyParser.json());
-app.use(bodyParser.raw());
+// express's own body parsers ARE body-parser's (express/lib/express.js
+// re-exports them), so the dev server carries no separate dependency on
+// body-parser — which was required here but never declared in package.json,
+// so it only resolved by npm hoisting and the dev server could not start
+// under pnpm's strict node_modules (copilot.test.js, 2026-11-19).
+app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
+app.use(express.raw());
 app.use(upload.array());
 
 wss.on('connection', (ws) => {

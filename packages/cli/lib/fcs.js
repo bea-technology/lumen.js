@@ -258,6 +258,21 @@ function placePluginsCss(html, cssTag) {
 }
 exports.placePluginsCss = placePluginsCss;
 
+// 2026-11-19 (owner): every built page names LumenJS and the release that built it, in its own HTML, so a page's
+// framework version can be read from the page itself (audits, support, bug reports) instead of guessed from asset
+// names. A page that already declares its own generator is left untouched, and no version means no tag. Shared by
+// `lm build` only — a dev server page is not a release.
+function withGeneratorMeta(html, version) {
+  html = String(html);
+  const v = String(version || "").trim();
+  if (!v || /<meta\b[^>]*\bname\s*=\s*["']generator["']/i.test(html)) return html;
+  const tag = '<meta name="generator" content="LumenJS ' + v + '">';
+  return /<\/head>/i.test(html)
+    ? html.replace(/<\/head>/i, function () { return tag + "\n</head>"; })
+    : tag + "\n" + html;
+}
+exports.withGeneratorMeta = withGeneratorMeta;
+
 function detectLocalProjectScripts(indexHtmlSource) {
   let found = [];
   let re = /<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi;
@@ -486,16 +501,6 @@ function create(conf) {
                 "lm.js",
                 String(corejs)
               );
-              fs.writeFileSync(
-                filePath +
-                path.sep +
-                "src" +
-                path.sep +
-                "css" +
-                path.sep +
-                "mobius.css",
-                String(mobiuscss)
-              );
             });
           })
           .catch((err) => {
@@ -537,10 +542,6 @@ function create(conf) {
         fs.writeFileSync(
           filePath + path.sep + "src" + path.sep + "js" + path.sep + "lm.js",
           String(corejs)
-        );
-        fs.writeFileSync(
-          filePath + path.sep + "src" + path.sep + "css" + path.sep + "mobius.css",
-          String(mobiuscss)
         );
       }
     });
@@ -889,28 +890,47 @@ function updateCore() {
   var projectJsPath = process.cwd() + path.sep + "src" + path.sep + "js" + path.sep + "lm.js";
   var projectCssPath = process.cwd() + path.sep + "src" + path.sep + "css" + path.sep + "mobius.css";
 
-  if (!fs.existsSync(process.cwd() + path.sep + "config.json") || !fs.existsSync(process.cwd() + path.sep + "src")) {
-    console.log("This doesn't look like a LumenJS project (no config.json/src here) — run this from your project's root.");
+  // 2026-12-07: a project is a folder with src/ that holds index.html or js/lm.js. config.json is NOT required: a
+  // --serverless project (console.roxyon.com, roxyon-ai-ui, roxyon.ai) keeps it out of git, so on every build server
+  // this command used to print "doesn't look like a LumenJS project", exit 0 and change nothing — the build then
+  // bundled the old runtime while the page claimed the new release. A refusal now fails the command (exit 1).
+  var src = process.cwd() + path.sep + "src";
+  var isProject = fs.existsSync(src) && (fs.existsSync(process.cwd() + path.sep + "config.json") ||
+    fs.existsSync(src + path.sep + "index.html") || fs.existsSync(projectJsPath));
+  if (!isProject) {
+    console.log("This doesn't look like a LumenJS project (no src/index.html or src/js/lm.js here) — run this from your project's root.");
+    process.exitCode = 1;
     return;
   }
   if (!fs.existsSync(libsPath + path.sep + "lm.js")) {
     console.log("This CLI install has no bundled runtime to copy from — reinstall @lmjs/cli.");
+    process.exitCode = 1;
     return;
   }
 
   addAgentFiles(process.cwd());
 
-  var oldSize = fs.existsSync(projectJsPath) ? fs.statSync(projectJsPath).size : null;
+  var oldJs = fs.existsSync(projectJsPath) ? fs.readFileSync(projectJsPath) : null;
+  var oldSize = oldJs ? oldJs.length : null;
   var newJs = fs.readFileSync(libsPath + path.sep + "lm.js");
   var newSize = newJs.length;
 
-  if (oldSize === newSize) {
+  // Compare the bytes, not the size: two runtimes of the same length are not the same runtime (2026-12-07).
+  if (oldJs && oldJs.equals(newJs)) {
     console.log("Already up to date — this project's src/js/lm.js already matches the installed @lmjs/cli's runtime (" + newSize + " bytes). Nothing to do.");
     return;
   }
 
+  if (!fs.existsSync(path.dirname(projectJsPath))) fs.mkdirSync(path.dirname(projectJsPath), { recursive: true });
   fs.writeFileSync(projectJsPath, newJs);
-  if (fs.existsSync(libsPath + path.sep + "mobius.css")) {
+  // 2026-12-16 (D-20261216-08): new projects load MobiusCSS from the Roxyon CDN; only a project that still
+  // links its own /css/mobius.css gets the local copy refreshed.
+  var projectIndexPath = process.cwd() + path.sep + "src" + path.sep + "index.html";
+  var linksLocalCss =
+    fs.existsSync(projectIndexPath) &&
+    /["']\/css\/(mobius|bea)\.css["']/.test(fs.readFileSync(projectIndexPath, "utf8"));
+  if (linksLocalCss && fs.existsSync(libsPath + path.sep + "mobius.css")) {
+    if (!fs.existsSync(path.dirname(projectCssPath))) fs.mkdirSync(path.dirname(projectCssPath), { recursive: true });
     fs.writeFileSync(projectCssPath, fs.readFileSync(libsPath + path.sep + "mobius.css"));
   }
 
@@ -924,15 +944,38 @@ exports.updateCore = updateCore;
 
 // 2026-10-07: AI coding agents (Claude Code, Cursor, Codex) read AGENTS.md / CLAUDE.md from a project's root on their
 // own; nothing else tells them a project is LumenJS. `lm create` copies both from files/project/; this adds them to
-// projects made before 2.5.3. A file the developer already has is never touched.
+// projects made before 2.5.3.
+// 2026-12-14 (D-20261214-04): it also REFRESHES the LumenJS part. Measured on the Roxyon builder: 29 of 33 projects
+// still had the 40-line AGENTS.md of October (no routing, no layouts), because an existing file was never touched, so
+// the builder followed a guide without the rules it broke. The framework's text now sits between
+// `<!-- lumenjs:begin -->` and `<!-- lumenjs:end -->` and is replaced on every update-core; anything after the end
+// marker is the project's own and is kept. An old generated file (its first line is the template's title, no
+// markers) is replaced whole; a file someone wrote themselves is never touched.
 function addAgentFiles(projectPath) {
   var tplDir = path.join(__dirname, "files", "project");
   var added = [];
   ["AGENTS.md", "CLAUDE.md"].forEach(function (f) {
     var dest = path.join(projectPath, f);
-    if (!fs.existsSync(dest) && fs.existsSync(path.join(tplDir, f))) {
-      fs.copyFileSync(path.join(tplDir, f), dest);
+    var tpl = path.join(tplDir, f);
+    if (!fs.existsSync(tpl)) return;
+    if (!fs.existsSync(dest)) {
+      fs.copyFileSync(tpl, dest);
       added.push(f);
+      return;
+    }
+    if (f !== "AGENTS.md") return;
+    var mine = fs.readFileSync(dest, "utf8");
+    var fresh = fs.readFileSync(tpl, "utf8");
+    var END = "<!-- lumenjs:end -->";
+    var next = null;
+    if (mine.indexOf("<!-- lumenjs:begin") === 0 && mine.indexOf(END) > -1) {
+      next = fresh.replace(/\n*$/, "\n") + mine.slice(mine.indexOf(END) + END.length).replace(/^\n/, "");
+    } else if (/^# AGENTS\.md — LumenJS project/.test(mine)) {
+      next = fresh;
+    }
+    if (next !== null && next !== mine) {
+      fs.writeFileSync(dest, next);
+      added.push(f + " (refreshed)");
     }
   });
   if (added.length) console.log("Added " + added.join(" + ") + " (points AI coding agents at the LumenJS reference).");
@@ -970,6 +1013,8 @@ function processCommands(cmd) {
   } else if (command == "build") {
     let cmds = process.argv;
     _bp(cmds);
+  } else if (command == "lint") {
+    require("./lint").command(process.argv.slice(3));
   } else if (command == "cdn-files") {
     // 2.7.0: writes this version's runtime files for cdn.roxyon.com/lumenjs/<version>/ (the release uploads them).
     _cdnRt.writeCdnFiles(process.argv[3] || "cdn", stripDevOnlyRuntime);
@@ -1025,7 +1070,33 @@ async function _bp(cmds) {
       spinner.fail("Build stopped: run `lm update-core` first, then build again.");
       process.exit(1);
     }
+    // `lm lint` (2026-12-14, D-20261214-04): code that works on first load and breaks later (a section picked from a
+    // variable, navigation by location, screens drawn as HTML strings…) never reaches dist/. `--no-lint` is for a
+    // person in an emergency; the Roxyon builder never passes it.
+    if (!process.argv.includes("--no-lint")) {
+      let _lint;
+      try {
+        const _first = require("./lint").writeBaselineOnce(projectPath);
+        if (_first) console.log(`\nlm lint: first run in this project, ${_first} existing error(s) recorded as known in .lumenjs/lint-baseline.json; new ones stop the build.`);
+        _lint = require("./lint").lint(projectPath);
+      } catch (_lintCrash) {
+        _lint = null; // the linter itself failing is never a reason to stop a build
+      }
+      if (_lint && _lint.findings.length) console.log("\n" + require("./lint").format(_lint) + "\n");
+      if (_lint && _lint.errors) {
+        spinner.fail(`Build stopped: lm lint found ${_lint.errors} error(s). Fix them (each says the right way), or run \`lm lint\` to see them again.`);
+        process.exit(1);
+      }
+    }
     var dest = projectPath + path.sep + "dist";
+    // Element → source map (2026-12-12): `.lumenjs/element-map.json`, built from src/, so it is right even when the build
+    // fails later, and a build can never fail because of it. An agent that is told "the Send button overlaps the logo"
+    // then looks the element up and edits its line, instead of grepping the whole tree.
+    try {
+      require("./element-map").writeElementMap(projectPath);
+    } catch (_elementMapError) {
+      // A map is a convenience: never a build error.
+    }
 
     let _views = getAllFiles(
       `${process.cwd()}` + path.sep + `src` + path.sep + `views` + path.sep,
@@ -1052,7 +1123,10 @@ async function _bp(cmds) {
     // V2 projects ship src/css/mobius.css; V1 projects ship src/css/bea.css.
     let _cssDir = projectPath + path.sep + `src` + path.sep + "css" + path.sep;
     let _mainCssName = ["mobius.css", "bea.css"].find((f) => fs.existsSync(_cssDir + f)) || null;
-    var beaCSSCode = _mainCssName ? fs.readFileSync(_cssDir + _mainCssName, "utf8") : "";
+    // 2026-12-16 (D-20261216-08): MobiusCSS is loaded from the Roxyon CDN, so a project that links it that way
+    // must not also get a bundled copy written into dist.
+    let _linksMainCss = /["']\/css\/(mobius|bea)\.css["']/.test(indexCode);
+    var beaCSSCode = _mainCssName && _linksMainCss ? fs.readFileSync(_cssDir + _mainCssName, "utf8") : "";
     var indexJs = fs.readFileSync(
       projectPath + path.sep + `src` + path.sep + "index.js",
       "utf8"
@@ -1329,7 +1403,7 @@ var _beaTn = "` +
     // every visitor download them again (app.<stamp>.js keeps its stamp: the update bar relies on it).
     let _cssAppFile = "app." + _cdnRt.shortHash(String(beaCSSCode)) + ".css";
     let _stylesFile = "styles.css";
-    if (_mainCssName) {
+    if (_mainCssName && _linksMainCss) {
       let _copied = dest + path.sep + "css" + path.sep + _mainCssName;
       if (fs.existsSync(_copied)) fs.unlinkSync(_copied);
       fs.writeFileSync(dest + path.sep + "css" + path.sep + _cssAppFile, String(beaCSSCode));
@@ -1391,7 +1465,32 @@ var _beaTn = "` +
     // last, stock select2 CSS overrode console.roxyon.com's selects (a second
     // native-looking arrow next to its own chevron).
     if (_pluginsCssTag) _indexOut = placePluginsCss(_indexOut, _pluginsCssTag);
+    // 2026-11-19 (owner): the page names LumenJS and the release that built it (see withGeneratorMeta). Read from
+    // this CLI's own package.json, so it is the version that produced this HTML, not the project's pin.
+    let _lmVer = "";
+    try {
+      _lmVer = String(_cdnRt.cliVersion() || "");
+    } catch (e) {
+      _lmVer = "";
+    }
+    _indexOut = withGeneratorMeta(_indexOut, _lmVer);
     fs.writeFileSync(dest + path.sep + "index.html", _indexOut);
+
+    // 2026-12-18: the tiny build stamp the open page polls for a new deploy (core/src/update-check.js).
+    try {
+      const _av = require("./app-version.js").writeAppVersion(dest, _dT);
+      spinner.info("app-version.json: build " + _av.build + " (" + _av.version + ", " + _av.bytes + " bytes)");
+    } catch (e) {
+      spinner.warn("app-version.json was not written: " + (e && e.message ? e.message : e));
+    }
+    // 2026-12-18: llms.txt, llms-full.txt, md/<page>.md and <page>.html for crawlers and AI agents (GEO).
+    try {
+      const _geo = require("./seo-files.js").writeGeoFiles(projectPath, dest, config);
+      spinner.info("AI files: " + _geo.pages + " pages, " + _geo.md + " markdown, " + _geo.html + " static HTML");
+    } catch (e) {
+      spinner.warn("AI files were not written: " + (e && e.message ? e.message : e));
+    }
+    spinner.start("Writing Files...");
 
     if (cmds.indexOf("--deploy") >= 0) {
       spinner.succeed("Writing Files").start("Uploading To Server..");

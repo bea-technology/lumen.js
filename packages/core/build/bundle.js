@@ -189,6 +189,21 @@ async function main() {
     fs.writeFileSync(outPath, core);
     console.log('Wrote ' + outPath + ' (' + core.length + ' bytes)');
     checkSyntax(core, outPath);
+    syncCliSeed(core);
+}
+
+// 2026-12-10: the CLI's runtime seed (packages/cli/lib/files/libs/lm.js) is
+// what every site actually loads and what build/cdn.js turns into cdn/lm.js
+// for jsDelivr, but it was only ever refreshed by a hand-run `cp`, so it
+// drifted from a fresh dist more than once (2.10.5 is the first release
+// whose seed carries the globals fix without a manual step). Written from
+// the exact same string as dist, so the two stay byte-identical — which
+// test/runtime-seed.integration.test.js asserts.
+function syncCliSeed(code) {
+    const seedPath = path.join(__dirname, '..', '..', 'cli', 'lib', 'files', 'libs', 'lm.js');
+    if (!fs.existsSync(path.dirname(seedPath))) return;
+    fs.writeFileSync(seedPath, code);
+    console.log('Synced CLI runtime seed ' + seedPath + ' (' + code.length + ' bytes)');
 }
 
 function checkSyntax(code, outPath) {

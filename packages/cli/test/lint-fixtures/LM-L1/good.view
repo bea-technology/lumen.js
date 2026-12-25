@@ -1,0 +1,13 @@
+<div class="p20">
+  <lmlst @query="queryList" :config="listConfig"></lmlst>
+</div>
+<script>
+  const listConfig = { total: 0 };
+  function queryList(ev, el, list, config, type) {
+    rx.get('/Classes/Products').then(function (r) {
+      config.total = r.count;
+      list.setData(r.results);
+    });
+  }
+  return { listConfig, queryList };
+</script>

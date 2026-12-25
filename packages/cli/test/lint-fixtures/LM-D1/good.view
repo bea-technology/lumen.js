@@ -1,0 +1,4 @@
+<ul><li :for="rows as r">{{ r.name }}</li></ul>
+<script>
+    var rows = [];
+</script>

@@ -1,0 +1,4 @@
+<div @scroll-bottom="more"></div>
+<script>
+    window.addEventListener("resize", fit);
+</script>

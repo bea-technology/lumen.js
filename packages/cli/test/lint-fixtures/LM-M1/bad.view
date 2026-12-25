@@ -1,0 +1,15 @@
+<div class="p20">
+  <button @click="openModal">Add a domain</button>
+  <div class="modal-overlay" :if="showAdd">
+    <div class="card p20">
+      <input class="input" :value="domain">
+      <button @click="save">Save</button>
+    </div>
+  </div>
+</div>
+<script>
+  const showAdd = false;
+  function openModal() { showAdd = true; refresh('showAdd'); }
+  function save() {}
+  return { showAdd, domain: '', openModal, save };
+</script>

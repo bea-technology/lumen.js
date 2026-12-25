@@ -1,0 +1,5 @@
+<nav>
+    <a href="/admin" n1="">Dashboard</a>
+    <a href="/admin/players" n1="players">Players</a>
+    <a href="/admin/groups" n1="groups">Groups</a>
+</nav>

@@ -1,0 +1,1 @@
+<div view="admin/{{ nodes[1] }}"></div>
