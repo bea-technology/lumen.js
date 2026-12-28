@@ -90,3 +90,29 @@ Build A Dist For Production Version & Deploy It Directly
 ```
 lm build --deploy
 ```
+
+## Search engines, shared links and AI assistants
+
+Most robots run no scripts. `lm build` gives them a basic copy of every fixed page (title, description, text). For the full
+page as people see it, item pages from a database included, run the reader on the server that holds the site
+(Node 18+ and Chrome or Chromium):
+
+1. `"reader": true` in `config.json`, then `lm build`. Apache: the rule is in `dist/.htaccess` (needs `mod_proxy_http`).
+   nginx: add the two parts of `nginx-reader.conf` to the server's config.
+2. On the server: `npx @lmjs/cli reader yoursite.com www.yoursite.com` (`--service` prints a systemd service for it).
+3. Check: `curl -A Googlebot https://yoursite.com/some-page` shows the page's words.
+
+Set `reader` only where a reader runs: with nginx, robots get the basic page while it is down; Apache answers them 503.
+
+**PHP hosting without Node** (Apache or LiteSpeed): the reader runs on any other machine of yours, and the site asks it through PHP.
+
+1. On that machine: `npx @lmjs/cli reader yoursite.com www.yoursite.com --name reader.example.com`, with
+   `https://reader.example.com` sent on to `127.0.0.1:3120` by its web server.
+2. `"reader": {"php": "https://reader.example.com"}` in `config.json`, then `lm build`: it adds `reader.php` and its rule to
+   `dist/`. No Node, Chrome or `mod_proxy` is needed on the hosting. Own `.htaccess`? `lm reader --php https://reader.example.com`
+   prints both.
+
+`reader.php` keeps a copy of each page. While the reader is away, robots get that copy or the site's own basic page, never an
+error. PHP cannot draw a LumenJS page by itself (that takes a browser), so with no reader anywhere robots keep the basic copy.
+
+Sites hosted on [Roxyon](https://roxyon.com) need none of this.

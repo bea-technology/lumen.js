@@ -1,5 +1,26 @@
 # @lmjs/cli
 
+## 2.16.0
+
+### Minor Changes
+
+- The page reader works for sites on plain PHP hosting (Apache or LiteSpeed), without Node, Chrome or `mod_proxy` there:
+  `"reader": {"php": "https://reader.example.com"}` in config.json makes `lm build` add `reader.php` and its rule. It asks a
+  reader on another machine, keeps a copy of each page, and gives that copy or the site's own basic page while the reader is
+  away. `lm reader --php <address>` prints both.
+- `lm reader --name reader.example.com`: one reader serves sites that live on other servers.
+
+## 2.15.0
+
+### Minor Changes
+
+- `lm reader <site>`: LumenJS has its own page reader. Search engines, link previews (WhatsApp, Facebook, X) and AI
+  assistants mostly run no scripts; the reader opens each page in a real browser on your server and gives them the finished
+  page, read again every 2 hours and at once when a link is shared. Item pages, titles, pictures, the sitemap and 404s
+  come by themselves.
+- `"reader": true` in config.json: `lm build` writes the rules that send robots to it, in `.htaccess` (Apache) and
+  `nginx-reader.conf` (nginx). Off by default; `lm reader --nginx` and `--apache` print them.
+
 ## 2.14.5
 
 ### Patch Changes

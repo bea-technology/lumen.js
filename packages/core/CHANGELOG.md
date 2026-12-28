@@ -1,5 +1,9 @@
 # @lmjs/core
 
+## 2.16.0
+
+- No runtime change: the version follows `@lmjs/cli` 2.16.0.
+
 ## 2.14.5
 
 ### Patch Changes

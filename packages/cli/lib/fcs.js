@@ -1015,6 +1015,8 @@ function processCommands(cmd) {
     _bp(cmds);
   } else if (command == "lint") {
     require("./lint").command(process.argv.slice(3));
+  } else if (command == "reader") {
+    require("./reader")(process.argv.slice(3));
   } else if (command == "cdn-files") {
     // 2.7.0: writes this version's runtime files for cdn.roxyon.com/lumenjs/<version>/ (the release uploads them).
     _cdnRt.writeCdnFiles(process.argv[3] || "cdn", stripDevOnlyRuntime);
@@ -1352,6 +1354,8 @@ var _beaTn = "` +
     try {
       const _seo = require("./seo-files.js").writeSeoFiles(projectPath, dest, config);
       if (!_seo.site) spinner.info("No site address (config.json \"domain\" or project_info.WebsiteURL): robots.txt has no Sitemap line and no sitemap.xml was made.");
+      const _rd = require("./seo-files.js").writeReaderRules(projectPath, dest, config);
+      if (_rd) spinner.info(_rd);
       spinner.start("Writing Files...");
     } catch (e) {
       spinner.warn("SEO files were not written: " + (e && e.message ? e.message : e));

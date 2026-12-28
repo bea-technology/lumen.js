@@ -377,7 +377,7 @@ Auth: `requireAuth`, `authView`, `auth()`, `View.props.redirect`, no page reload
 
 ## Roxyon Base: rx.js only
 
-The backend is Roxyon Base, and the browser talks to it through **rx.js 2.0.5** (loaded in `index.html`, set up
+The backend is [Roxyon](https://roxyon.com) Base, and the browser talks to it through **rx.js 2.0.5** (loaded in `index.html`, set up
 once in `src/index.js` by `lm create`):
 
 ```html
@@ -536,7 +536,7 @@ Before writing any custom code, check the list above. If LumenJS does it, use it
 or a hand-rolled router is a bug, not a feature. Three that were re-invented and must not be again — routing
 (`nodes[]` + `pushURL`), the auth gate (`requireAuth` + `authView`), and the chat rail (`n1` + plain links).
 
-*Before building or editing any Roxyon LumenJS site, check the latest `@lmjs` version with one registry lookup
+*Before building or editing any [Roxyon](https://roxyon.com) LumenJS site, check the latest `@lmjs` version with one registry lookup
 (`npm view @lmjs/core version`) and update first if the project is behind.*
 
 One lookup, not a version hunt. No task is "upgrade to X" on its own: the build always takes the latest, and being
@@ -549,4 +549,31 @@ Published for outside agents: this file ships into every project `lm create` mak
 to an existing one). Online, condensed: https://lumenjs.com/llms.txt. Online, long form with the source
 references: https://lumenjs.com/llms/lumenjs.txt, **§14 "App shells"**.
 Written against `@lmjs/core` 2.9.0 — check `lm --version` before relying on a version-specific detail.
+
+## Search engines, shared links and AI assistants
+
+Most robots run no scripts. `lm build` gives them a basic copy of every fixed page (title, description, text). For the full
+page as people see it, item pages from a database included, run the reader on the server that holds the site
+(Node 18+ and Chrome or Chromium):
+
+1. `"reader": true` in `config.json`, then `lm build`. Apache: the rule is in `dist/.htaccess` (needs `mod_proxy_http`).
+   nginx: add the two parts of `nginx-reader.conf` to the server's config.
+2. On the server: `npx @lmjs/cli reader yoursite.com www.yoursite.com` (`--service` prints a systemd service for it).
+3. Check: `curl -A Googlebot https://yoursite.com/some-page` shows the page's words.
+
+Set `reader` only where a reader runs: with nginx, robots get the basic page while it is down; Apache answers them 503.
+
+**PHP hosting without Node** (Apache or LiteSpeed): the reader runs on any other machine of yours, and the site asks it through PHP.
+
+1. On that machine: `npx @lmjs/cli reader yoursite.com www.yoursite.com --name reader.example.com`, with
+   `https://reader.example.com` sent on to `127.0.0.1:3120` by its web server.
+2. `"reader": {"php": "https://reader.example.com"}` in `config.json`, then `lm build`: it adds `reader.php` and its rule to
+   `dist/`. No Node, Chrome or `mod_proxy` is needed on the hosting. Own `.htaccess`? `lm reader --php https://reader.example.com`
+   prints both.
+
+`reader.php` keeps a copy of each page. While the reader is away, robots get that copy or the site's own basic page, never an
+error. PHP cannot draw a LumenJS page by itself (that takes a browser), so with no reader anywhere robots keep the basic copy.
+
+Sites hosted on [Roxyon](https://roxyon.com) need none of this.
+
 <!-- lumenjs:end -->

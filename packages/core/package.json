@@ -1,6 +1,6 @@
 {
   "name": "@lmjs/core",
-  "version": "2.14.5",
+  "version": "2.16.0",
   "description": "LumenJS reactive core runtime — the reactive engine, HTML/JS AST compiler, realtime socket client, and delegated event listeners powering LumenJS applications.",
   "files": [
     "dist/",

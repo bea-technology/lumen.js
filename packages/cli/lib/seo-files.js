@@ -339,4 +339,26 @@ function writeGeoFiles(projectPath, dest, config) {
   return done;
 }
 
-module.exports = { writeSeoFiles, writeGeoFiles, siteUrl, pageRoutes, seoCfg, geoPages };
+/**
+ * config.json "reader": true (or the reader's address, or {"php": "<address>"} for PHP hosting): the server sends robots to the page reader (lib/reader, `lm reader`).
+ * The rule goes into the built .htaccess, unless the project ships its own, and nginx-reader.conf lands beside config.json.
+ * Off by default: a rule that points at a reader nobody runs would give robots an error.
+ */
+function writeReaderRules(projectPath, dest, config) {
+  const want = config && config.reader;
+  if (!want) return "";
+  const rules = require("./reader/rules.js");
+  const php = typeof want === "object" && !!want.php;
+  const at = want === true || want.php === true ? rules.READER : rules.address(php ? want.php : want);
+  if (!at) return 'config.json "reader" is not an address: use true, or "http://127.0.0.1:3120". No robot rules were written.';
+  fs.writeFileSync(path.join(projectPath, "nginx-reader.conf"), rules.nginx(at));
+  if (php) fs.writeFileSync(path.join(dest, "reader.php"), rules.php(at));
+  const f = path.join(dest, ".htaccess"), mark = "# /about -> /about.html";
+  if (fs.existsSync(path.join(projectPath, "src", ".htaccess"))) return "This project has its own .htaccess: add the rule that `lm reader --" + (php ? "php " + at : "apache") + "` prints. For nginx: nginx-reader.conf.";
+  const now = fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+  if (!now.includes(mark)) return "";
+  fs.writeFileSync(f, now.replace(mark, () => (php ? rules.apachePhp() : rules.apache(at)) + "\n" + mark));
+  return "";
+}
+
+module.exports = { writeReaderRules, writeSeoFiles, writeGeoFiles, siteUrl, pageRoutes, seoCfg, geoPages };
