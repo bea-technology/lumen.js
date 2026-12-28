@@ -1,5 +1,12 @@
 # @lmjs/cli
 
+## 2.14.5
+
+### Patch Changes
+
+- Ships the `@lmjs/core` 2.14.5 runtime: pages with lists and `:if` blocks no longer slow down with use, and a sub-view's
+  script runs once per mount.
+
 ## 2.14.4
 
 ### Patch Changes

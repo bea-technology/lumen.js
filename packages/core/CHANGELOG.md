@@ -1,5 +1,15 @@
 # @lmjs/core
 
+## 2.14.5
+
+### Patch Changes
+
+- A page no longer gets slower the longer it is used. Showing an `:if` block or adding a `:for` row builds a new engine, and
+  the old one stayed subscribed for the life of the page, so every update also ran all the dead ones. A search box over a
+  table went from instant to more than a second per key after a few searches, and the page then froze.
+- A burst of updates mounts a sub-view once. It could run the view's script several times, and with it every request that
+  script makes.
+
 ## 2.14.4
 
 ### Patch Changes

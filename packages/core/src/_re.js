@@ -978,6 +978,16 @@ class _lm {
         this.sbscrbs.push(view);
     }
 
+    // 2026-12-28: showing an :if section or adding a :for row always builds a new engine, and the old one stayed in
+    // `sbscrbs` for the life of the page. Every update then also ran all the dead ones, and those rendered their own
+    // rows again, so a search box over a table got slower with every key until the page froze (Rahimoun Academy: 40 MB
+    // -> 530 MB and 1.5 s per key after four searches). A new array, never a splice: update() may be walking the old one.
+    unsubscribe(re) {
+        if (!re) return;
+        re._dead = true;
+        this.sbscrbs = this.sbscrbs.filter((v) => v !== re.view);
+    }
+
     scopedEval(context, expr, kk) {
         // cl("Cleaning", expr, kk, context);
         // 2026-09-14: `ctx` was read/deleted here before its own `let ctx =`
@@ -1312,6 +1322,8 @@ class _lm {
     async hideSectionCX(cx) {
         if (cx.ref.node.isConnected) await fireRenderHook(cx, 'before-render', cx.ref.node, { visible: false });
         cx.ref.isPreConnected = false;
+        // Shown again, it is built afresh.
+        if (cx.ref._re) { this.unsubscribe(cx.ref._re); cx.ref._re = null; }
         cx.ref.node.replaceWith(cx.ref);
     }
 
@@ -1385,6 +1397,7 @@ class _lm {
     }
 
     update(k) {
+        if (this._dead) return;
         if (!this._ready) return;
         // cl("Hello", k);
 
@@ -1427,8 +1440,9 @@ class _lm {
 
         this.updateCXRs(k);
         this.updateLXRs(k);
-        for (let sbscsi = 0; sbscsi < this.sbscrbs.length; sbscsi++) {
-            const sbscr = this.sbscrbs[sbscsi];
+        const _subs = this.sbscrbs;
+        for (let sbscsi = 0; sbscsi < _subs.length; sbscsi++) {
+            const sbscr = _subs[sbscsi];
             sbscr._re.update(k);
         }
 
@@ -1782,6 +1796,7 @@ class _lm {
                         if (tx) {
                             tx.remove();
                             tx.node.remove();
+                            this.unsubscribe(tx._re);
                             delete cx.ref.nodes[keyed];
                             // if(ref.isConnected){
                             // } else if(ref.node.isConnected){
@@ -3662,10 +3677,11 @@ async function _renderSectionNow(tx, doc, par, k, sectionsData) {
     // if(par) {
     //     _re.reactiveVariables = par.reactiveVariables;
     // }
+    if (tx._re && tx._re !== _re && par) par.unsubscribe(tx._re);
     tx._re = _re;
 
     // Hidden (hideSectionCX) while it was being rendered: keep it out of the page.
-    if (tx.isPreConnected === false) return _re;
+    if (tx.isPreConnected === false) { if (par) par.unsubscribe(_re); tx._re = null; return _re; }
 
     if (tx.node) {
         tx.replaceWith(tx.node);
@@ -4078,7 +4094,16 @@ async function renderView(n, isSub, d, type = 'views', viewsArr, scopeBase = ["V
                     const _page = _lmPageOf(el);
                     if (_page && !_lmPageIsCurrent(_page)) continue;
                     const _ownedBefore = _lmResolveScope(_subPath) === el;
-                    let _re = await renderHST(hst, n, 'sub', undefined, null, _subPath, el.vars, el.fns, el.views);
+                    // 2026-12-28: one burst of updates asks for the same mount several times before the first is done, and each
+                    // ran the view's script again (every Academy admin page fetched its data 7 times).
+                    if (!force && el._lmMounting === n) continue;
+                    el._lmMounting = n;
+                    let _re;
+                    try {
+                        _re = await renderHST(hst, n, 'sub', undefined, null, _subPath, el.vars, el.fns, el.views);
+                    } finally {
+                        if (el._lmMounting === n) el._lmMounting = undefined;
+                    }
                     if (_ownedBefore && _lmResolveScope(_subPath) !== el) continue;
                     if (_page && !_lmPageIsCurrent(_page)) continue;
                     Object.defineProperty(_re, '_lmHost', { value: el, enumerable: false, configurable: true, writable: true });
